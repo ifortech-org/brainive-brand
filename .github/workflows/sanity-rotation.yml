@@ -1,0 +1,221 @@
+name: Rotazione Sanity su Vercel
+
+on:
+  workflow_dispatch:
+    inputs:
+      operazione:
+        description: "plan verifica, apply sostituisce il token e ridistribuisce Production"
+        type: choice
+        default: plan
+        options:
+          - plan
+          - apply
+
+permissions: {}
+
+concurrency:
+  group: sanity-rotation-vercel
+  cancel-in-progress: false
+
+jobs:
+  rotation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Controlla configurazione ed esegui l’operazione
+        shell: bash
+        env:
+          OPERAZIONE: ${{ inputs.operazione }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          SANITY_AUTH_TOKEN: ${{ secrets.SANITY_AUTH_TOKEN }}
+          SANITY_ROTATION_TARGET: ${{ secrets.SANITY_ROTATION_TARGET }}
+        run: |
+          set -euo pipefail
+
+          : "${VERCEL_TOKEN:?Configura il secret VERCEL_TOKEN}"
+          : "${SANITY_AUTH_TOKEN:?Configura il secret SANITY_AUTH_TOKEN}"
+          : "${SANITY_ROTATION_TARGET:?Configura il secret SANITY_ROTATION_TARGET}"
+
+          fail() {
+            printf '%s\n' "$1" >&2
+            exit 1
+          }
+
+          jq -es 'length == 1 and (.[0] | type == "object")' \
+            <<< "$SANITY_ROTATION_TARGET" >/dev/null 2>&1 \
+            || fail "SANITY_ROTATION_TARGET deve contenere solo un oggetto JSON, da { a }."
+
+          config() {
+            jq -er --arg key "$1" '.[$key] | select(type == "string" and length > 0)' \
+              <<< "$SANITY_ROTATION_TARGET" \
+              || fail "Campo $1 mancante o non valido in SANITY_ROTATION_TARGET."
+          }
+
+          shift_months() {
+            local year month day time target_month month_length
+            local -a month_days=(31 28 31 30 31 30 31 31 30 31 30 31)
+            IFS='-T' read -r year month day time <<< "$1"
+            target_month=$((10#$year * 12 + 10#$month - 1 + $2))
+            year=$((target_month / 12))
+            month=$((target_month % 12 + 1))
+            month_length=${month_days[month - 1]}
+            if ((month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))); then
+              month_length=29
+            fi
+            day=$((10#$day))
+            if ((day > month_length)); then day=$month_length; fi
+            printf '%04d-%02d-%02dT%s\n' "$year" "$month" "$day" "$time"
+          }
+
+          api_get() {
+            local token="$1"
+            shift
+            curl --fail --silent --show-error --max-time 25 \
+              --header "Authorization: Bearer $token" --get "$@"
+          }
+
+          api_write() {
+            local method="$1" token="$2" url="$3"
+            curl --fail --silent --show-error --max-time 30 --request "$method" \
+              --header "Authorization: Bearer $token" \
+              --header "Content-Type: application/json" --data-binary @- "$url"
+          }
+
+          project_id=$(config vercelProjectId)
+          team_id=$(config vercelTeamId)
+          key=$(config vercelKey)
+          branch=$(config productionBranch)
+          sanity_project=$(config sanityProjectId)
+          rotation_time=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          previous_date=$(shift_months "$rotation_time" -3)
+          expires_at=$(shift_months "$rotation_time" 3)
+          new_label="sanity-key-${rotation_time:5:2}-${rotation_time:0:4}"
+          previous_label="sanity-key-${previous_date:5:2}-${previous_date:0:4}"
+          vercel="https://api.vercel.com"
+          robots_url="https://api.sanity.io/v2025-07-11/access/project/$sanity_project/robots"
+
+          project=$(api_get "$VERCEL_TOKEN" "$vercel/v9/projects/$project_id" \
+            --data-urlencode "teamId=$team_id")
+          jq -e --arg id "$project_id" --arg branch "$branch" \
+            '.id == $id and .link.productionBranch == $branch' <<< "$project" >/dev/null \
+            || fail "Il progetto o il branch di produzione non corrisponde."
+          project_name=$(jq -er '.name' <<< "$project")
+          live_id=$(jq -er '.targets.production.id | select(type == "string" and startswith("dpl_"))' \
+            <<< "$project") || fail "Vercel non ha indicato il deployment Production attivo."
+
+          env_response=$(api_get "$VERCEL_TOKEN" "$vercel/v10/projects/$project_id/env" \
+            --data-urlencode "teamId=$team_id" --data-urlencode "decrypt=false")
+          matching_envs=$(jq -ce --arg key "$key" '
+            [.envs[] | select(.key == $key) | {
+              id, type, ambienti: ([.target // []] | flatten),
+              custom: ((.customEnvironmentIds // []) | length),
+              integrazione: (.configurationId != null)
+            }]
+          ' <<< "$env_response")
+          jq -c '[.[] | {ambienti, custom, integrazione}]' <<< "$matching_envs"
+          env_entry=$(jq -ce '
+            [.[] | select(.ambienti | index("production"))]
+            | select(length == 1) | .[0]
+            | select((.id | type == "string") and .custom == 0 and (.integrazione | not))
+            | select(.type == "encrypted" or .type == "sensitive")
+          ' <<< "$matching_envs") || fail "Serve una sola variabile Production di progetto, encrypted o sensitive."
+          env_id=$(jq -er '.id' <<< "$env_entry")
+
+          robots='[]'
+          cursor_args=(--data-urlencode "limit=100")
+          while true; do
+            page=$(api_get "$SANITY_AUTH_TOKEN" "$robots_url" "${cursor_args[@]}")
+            robots=$(jq -c --argjson previous "$robots" '$previous + .data' <<< "$page")
+            cursor=$(jq -r '.nextCursor // empty' <<< "$page")
+            [[ -n "$cursor" ]] || break
+            cursor_args=(--data-urlencode "nextCursor=$cursor")
+          done
+          jq -e --arg label "$new_label" 'all(.[]; .label != $label)' <<< "$robots" >/dev/null \
+            || fail "Il token $new_label esiste già. Controlla Sanity e il deploy prima di riprovare."
+
+          previous_robots=$(jq -ce --arg label "$previous_label" '
+            [.[] | select(.label == $label)]
+            | select(length <= 1)
+          ' <<< "$robots") \
+            || fail "Più token Sanity hanno il nome $previous_label."
+
+          if [[ "$previous_robots" == "[]" ]]; then
+            echo "Nessun token con il nome del trimestre precedente. Il nuovo token userà il ruolo Viewer."
+            robot_access=$(jq -nc --arg project "$sanity_project" '
+              {memberships: [{resourceType: "project", resourceId: $project, roleNames: ["viewer"]}]}
+            ')
+          else
+            robot_access=$(jq -ce --arg project "$sanity_project" '
+              .[0]
+              | select(.managedBy.resourceType == "project" and .managedBy.resourceId == $project)
+              | select((.memberships | length) > 0 and
+                  all(.memberships[]; .resourceType == "project" and .resourceId == $project
+                      and (.roleNames | length) > 0))
+              | {memberships: [.memberships[] | {resourceType, resourceId, roleNames}]}
+                + (if .networkPolicy == null then {}
+                   else {networkPolicy: {allowedSourceCidrs: .networkPolicy.allowedSourceCidrs}} end)
+            ' <<< "$previous_robots") \
+              || fail "Il token precedente non risulta gestito esclusivamente dal progetto Sanity configurato."
+          fi
+
+          robot_body=$(jq -ce --arg label "$new_label" --arg expires_at "$expires_at" '
+            . + {label: $label, expiresAt: $expires_at}
+          ' <<< "$robot_access")
+
+          printf 'Piano verificato. Nuovo token %s con scadenza %s.\n' "$new_label" "$expires_at"
+          if [[ "$OPERAZIONE" == "plan" ]]; then
+            exit 0
+          fi
+          [[ "$OPERAZIONE" == "apply" ]] || fail "Operazione sconosciuta."
+
+          current_project=$(api_get "$VERCEL_TOKEN" "$vercel/v9/projects/$project_id" \
+            --data-urlencode "teamId=$team_id")
+          jq -e --arg id "$project_id" --arg branch "$branch" --arg live_id "$live_id" '
+            .id == $id and .link.productionBranch == $branch and .targets.production.id == $live_id
+          ' <<< "$current_project" >/dev/null \
+            || fail "La configurazione o il deployment Production è cambiato durante il controllo. Rilancia il piano."
+
+          created=$(api_write POST "$SANITY_AUTH_TOKEN" "$robots_url" <<< "$robot_body") \
+            || fail "Creazione Sanity non confermata. Controlla Sanity prima di riprovare."
+          new_token=$(jq -er '.token | select(type == "string" and length > 0)' <<< "$created") \
+            || fail "Sanity non ha restituito il segreto atteso. Controlla il token creato prima di riprovare."
+          printf '::add-mask::%s\n' "$new_token"
+          printf 'Creato il token %s con scadenza %s.\n' "$new_label" "$expires_at"
+
+          jq -n --arg value "$new_token" '{value: $value}' \
+            | api_write PATCH "$VERCEL_TOKEN" "$vercel/v9/projects/$project_id/env/$env_id?teamId=$team_id" >/dev/null \
+            || fail "Aggiornamento Vercel non confermato. Controlla la variabile prima di riprovare."
+          unset created new_token
+          echo "Valore aggiornato in Vercel."
+
+          deploy_body=$(jq -nc --arg name "$project_name" --arg id "$live_id" \
+            '{name: $name, deploymentId: $id, target: "production"}')
+          deploy_response=$(api_write POST "$VERCEL_TOKEN" \
+            "$vercel/v13/deployments?teamId=$team_id&forceNew=1" <<< "$deploy_body") \
+            || fail "Variabile aggiornata. Controlla la dashboard Vercel prima di ripetere il redeploy."
+          new_deploy_id=$(jq -er '.id | select(type == "string" and startswith("dpl_"))' <<< "$deploy_response")
+          echo "Redeploy Production avviato."
+
+          for attempt in {1..70}; do
+            deploy=$(api_get "$VERCEL_TOKEN" "$vercel/v13/deployments/$new_deploy_id" \
+              --data-urlencode "teamId=$team_id")
+            state=$(jq -er '.readyState' <<< "$deploy")
+            case "$state" in
+              ERROR|CANCELED|BLOCKED|DELETED)
+                fail "Redeploy interrotto. Verifica lo stato in Vercel. Il token precedente è ancora valido."
+                ;;
+              READY)
+                if jq -e '.aliasAssigned == true and .aliasError == null' <<< "$deploy" >/dev/null; then
+                  current=$(api_get "$VERCEL_TOKEN" "$vercel/v9/projects/$project_id" \
+                    --data-urlencode "teamId=$team_id")
+                  if jq -e --arg id "$new_deploy_id" '.targets.production.id == $id' \
+                    <<< "$current" >/dev/null; then
+                    echo "Nuovo deployment attivo in Production. Verifica i contenuti della homepage."
+                    exit 0
+                  fi
+                fi
+                ;;
+            esac
+            sleep 10
+          done
+          fail "Conferma del redeploy ancora in attesa. Controlla Production in Vercel."
